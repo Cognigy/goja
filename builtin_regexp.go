@@ -178,6 +178,74 @@ func escapeInvalidUtf16(s String) string {
 	return s.String()
 }
 
+// generalCategoryShortNames maps the long ECMAScript General_Category values (and their aliases) to the short names,
+// which are the only ones regexp2 v1 knows.
+var generalCategoryShortNames = map[string]string{
+	"Letter": "L", "Cased_Letter": "LC", "Uppercase_Letter": "Lu", "Lowercase_Letter": "Ll", "Titlecase_Letter": "Lt",
+	"Modifier_Letter": "Lm", "Other_Letter": "Lo",
+	"Mark": "M", "Combining_Mark": "M", "Spacing_Mark": "Mc", "Enclosing_Mark": "Me", "Nonspacing_Mark": "Mn",
+	"Number": "N", "Decimal_Number": "Nd", "digit": "Nd", "Letter_Number": "Nl", "Other_Number": "No",
+	"Punctuation": "P", "punct": "P", "Connector_Punctuation": "Pc", "Dash_Punctuation": "Pd",
+	"Close_Punctuation": "Pe", "Final_Punctuation": "Pf", "Initial_Punctuation": "Pi", "Other_Punctuation": "Po",
+	"Open_Punctuation": "Ps",
+	"Symbol":           "S", "Currency_Symbol": "Sc", "Modifier_Symbol": "Sk", "Math_Symbol": "Sm", "Other_Symbol": "So",
+	"Separator": "Z", "Line_Separator": "Zl", "Paragraph_Separator": "Zp", "Space_Separator": "Zs",
+	"Other": "C", "Control": "Cc", "cntrl": "Cc", "Format": "Cf", "Unassigned": "Cn", "Private_Use": "Co",
+	"Surrogate": "Cs",
+}
+
+func unicodePropertyName(name string) string {
+	key, value, found := strings.Cut(name, "=")
+	if !found {
+		if short, ok := generalCategoryShortNames[name]; ok {
+			return short
+		}
+		return name
+	}
+	switch key {
+	case "General_Category", "gc":
+		if short, ok := generalCategoryShortNames[value]; ok {
+			return short
+		}
+		return value
+	case "Script", "sc":
+		return value
+	}
+	// Other keys (e.g. Script_Extensions) are left as they are, so regexp2 rejects them with a SyntaxError.
+	return name
+}
+
+// normalizeUnicodePropertyEscapes rewrites the ECMAScript forms of \p{...} and \P{...} that regexp2 v1 does not know
+// (long General_Category names, "General_Category=" / "gc=" and "Script=" / "sc=" keys) into the short names it does
+// know. Anything else, e.g. binary properties such as Emoji, is left as it is and rejected by regexp2.
+func normalizeUnicodePropertyEscapes(pattern string) string {
+	if !strings.Contains(pattern, `\p{`) && !strings.Contains(pattern, `\P{`) {
+		return pattern
+	}
+	var sb strings.Builder
+	sb.Grow(len(pattern))
+	for i := 0; i < len(pattern); i++ {
+		if pattern[i] != '\\' || i+1 >= len(pattern) {
+			sb.WriteByte(pattern[i])
+			continue
+		}
+		if next := pattern[i+1]; (next == 'p' || next == 'P') && i+2 < len(pattern) && pattern[i+2] == '{' {
+			if end := strings.IndexByte(pattern[i+3:], '}'); end >= 0 {
+				sb.WriteString(pattern[i : i+3])
+				sb.WriteString(unicodePropertyName(pattern[i+3 : i+3+end]))
+				sb.WriteByte('}')
+				i += 3 + end
+				continue
+			}
+		}
+		// Copy the escaped character as well, so that an escaped backslash is not taken for the start of an escape.
+		sb.WriteByte(pattern[i])
+		sb.WriteByte(pattern[i+1])
+		i++
+	}
+	return sb.String()
+}
+
 func compileRegexpFromValueString(patternStr String, flags string) (*regexpPattern, error) {
 	return compileRegexp(escapeInvalidUtf16(patternStr), flags)
 }
@@ -236,7 +304,7 @@ func compileRegexp(patternStr, flags string) (p *regexpPattern, err error) {
 	}
 
 	if unicode {
-		patternStr = convertRegexpToUnicode(patternStr)
+		patternStr = normalizeUnicodePropertyEscapes(convertRegexpToUnicode(patternStr))
 	} else {
 		patternStr = convertRegexpToUtf16(patternStr)
 	}

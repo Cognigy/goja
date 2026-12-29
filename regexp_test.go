@@ -34,6 +34,26 @@ func TestRegexpUnicodePropertyEscapes(t *testing.T) {
 	testScript(SCRIPT, valueTrue, t)
 }
 
+func TestRegexpUnicodePropertyEscapeNames(t *testing.T) {
+	// regexp2 v1 only knows the short General_Category names and script names, so the long names and the
+	// "gc=" / "General_Category=" / "sc=" / "Script=" forms are rewritten before compiling.
+	const SCRIPT = `
+	assert(/^\p{Lowercase_Letter}+$/u.test("grüße"), "long name");
+	assert(/^\p{gc=Lu}$/u.test("A") && !/^\p{gc=Lu}$/u.test("a"), "gc=");
+	assert(/^\p{General_Category=Decimal_Number}$/u.test("7"), "General_Category=");
+	assert(/^\p{Script=Greek}+$/u.test("αβγ") && !/^\p{sc=Greek}$/u.test("a"), "Script= and sc=");
+	assert(/^\P{Letter}$/u.test("1") && !/^\P{Letter}$/u.test("a"), "negated long name");
+	assert(/^[\p{Letter}\p{digit}]+$/u.test("abc9"), "in a class");
+	assert(/^\\p{Letter}$/u.test("\\p{Letter}"), "escaped backslash stays a literal");
+	assert.sameValue(/\p{Lowercase_Letter}/u.source, "\\p{Lowercase_Letter}", "source is kept");
+	["\\p{Emoji}", "\\p{Script_Extensions=Greek}", "\\p{Latn}"].forEach(function (pattern) {
+		assert.throws(SyntaxError, function () { new RegExp(pattern, "u"); }, pattern);
+	});
+	assert(/^\p{Letter}$/.test("p{Letter}"), "no u flag: identity escape");
+	`
+	testScriptWithTestLib(SCRIPT, _undefined, t)
+}
+
 func TestRegexp2(t *testing.T) {
 	const SCRIPT = `
 	var r = new RegExp("(['\"])(.*?)['\"]");
