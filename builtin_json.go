@@ -177,6 +177,78 @@ type _builtinJSON_stringifyContext struct {
 	gap, indent      string
 	buf              bytes.Buffer
 	allAscii         bool
+	limit            int // the most bytes of output allowed, or 0 for no limit
+}
+
+// checkLimit throws a RangeError if the output, with extra more bytes, would be over the limit.
+func (ctx *_builtinJSON_stringifyContext) checkLimit(extra int) {
+	if ctx.limit > 0 && extra > ctx.limit-ctx.buf.Len() {
+		panic(ctx.r.newError(ctx.r.getRangeError(), "JSON output is larger than the limit of %d bytes", ctx.limit))
+	}
+}
+
+// minTypedArrayJSONLength is the length of the shortest JSON object a typed array of n elements can be:
+// {"0":0,"1":0}
+func minTypedArrayJSONLength(n int) int {
+	// every element has two quotes, a colon, a value and a comma or closing brace
+	length := 1 + 5*n
+	for digits, first := 1, 0; first < n; digits++ {
+		next := int(math.Pow10(digits))
+		last := next
+		if n < last {
+			last = n
+		}
+		length += digits * (last - first)
+		first = next
+	}
+	return length
+}
+
+// unwrapProxy returns the object behind any number of proxies.
+func unwrapProxy(o *Object) *Object {
+	for {
+		p, ok := o.self.(*proxyObject)
+		if !ok || p.target == nil {
+			return o
+		}
+		o = p.target
+	}
+}
+
+// MarshalJSONWithLimit is JSON.stringify(v, replacer), failing with a RangeError once the output would be
+// longer than limit bytes, rather than building it first. A limit of 0 means no limit, and replace may be nil.
+// It returns nil for a value that has no JSON form. JSON.stringify called by a script is not limited.
+//
+// With a replacer it runs like a call of JSON.stringify from Go: queued jobs run afterwards, and an interrupt is
+// returned as an error. Without one it runs like MarshalJSON.
+func (r *Runtime) MarshalJSONWithLimit(v Value, limit int, replace func(Value) Value) ([]byte, error) {
+	ctx := _builtinJSON_stringifyContext{
+		r:     r,
+		limit: limit,
+	}
+	if replace != nil {
+		ctx.replacerFunction = func(call FunctionCall) Value {
+			return replace(call.Argument(1))
+		}
+	}
+
+	var ok bool
+	walk := func() {
+		if ok = ctx.do(v); ok {
+			ctx.checkLimit(0)
+		}
+	}
+	if replace != nil {
+		if err := r.runWrapped(walk); err != nil {
+			return nil, err
+		}
+	} else if ex := r.vm.try(walk); ex != nil {
+		return nil, ex
+	}
+	if !ok {
+		return nil, nil
+	}
+	return ctx.buf.Bytes(), nil
 }
 
 func (r *Runtime) builtinJSON_stringify(call FunctionCall) Value {
@@ -279,6 +351,7 @@ func (ctx *_builtinJSON_stringifyContext) do(v Value) bool {
 }
 
 func (ctx *_builtinJSON_stringifyContext) str(key Value, holder *Object) bool {
+	ctx.checkLimit(0)
 	value := nilSafe(holder.get(key, nil))
 
 	switch value.(type) {
@@ -350,6 +423,8 @@ func (ctx *_builtinJSON_stringifyContext) str(key Value, holder *Object) bool {
 			ctx.buf.WriteString("false")
 		}
 	case String:
+		// before quoting: each UTF-16 unit is at least one byte of output
+		ctx.checkLimit(value1.Length())
 		ctx.quote(value1)
 	case valueInt:
 		ctx.buf.WriteString(value.String())
@@ -431,6 +506,11 @@ func (ctx *_builtinJSON_stringifyContext) jo(object *Object) {
 		ctx.indent += ctx.gap
 	}
 
+	// before listing the keys: that list takes many times the memory of the typed array itself
+	if a, ok := unwrapProxy(object).self.(*typedArrayObject); ok && ctx.limit > 0 && ctx.propertyList == nil {
+		ctx.checkLimit(minTypedArrayJSONLength(a.length))
+	}
+
 	ctx.buf.WriteByte('{')
 	mark := ctx.buf.Len()
 	var separator string
@@ -455,7 +535,9 @@ func (ctx *_builtinJSON_stringifyContext) jo(object *Object) {
 		if !empty {
 			ctx.buf.WriteString(separator)
 		}
-		ctx.quote(name.toString())
+		key := name.toString()
+		ctx.checkLimit(key.Length())
+		ctx.quote(key)
 		if ctx.gap != "" {
 			ctx.buf.WriteString(": ")
 		} else {
