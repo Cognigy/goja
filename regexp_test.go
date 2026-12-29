@@ -1,7 +1,9 @@
 package goja
 
 import (
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestRegexp1(t *testing.T) {
@@ -773,19 +775,88 @@ func TestRegexpUnicodeEscape(t *testing.T) {
 }
 
 func TestRegexp2MatchError(t *testing.T) {
-	// A regexp2 match error (here the backtracking stack limit) must be thrown, not reported as no match.
+	// A regexp2 match error (here the match timeout) must be thrown, not reported as no match.
 	const SCRIPT = `
-	const s = "a".repeat(100000);
-	assert.throws(RangeError, () => /^(?=a)(a)*$/.test(s), "test");
-	assert.throws(RangeError, () => /^(?=a)(a)*$/u.exec(s), "exec (u)");
-	assert.throws(RangeError, () => s.match(/(?=a)(a)*/g), "match (g)");
-	assert.throws(RangeError, () => (s + "\u00e9").match(/(?=a)(a)*/gu), "match (gu)");
-	assert.throws(RangeError, () => ("b" + s).match(/b|(?=a)(a)*/g), "match (g), next match");
-	assert.throws(RangeError, () => ("b" + s + "\u00e9").match(/b|(?=a)(a)*/gu), "match (gu), next match");
-	assert.throws(RangeError, () => s.replace(/(?=a)(a)*/, ""), "replace");
-	assert.throws(RangeError, () => s.split(/(?=a)(a)*/), "split");
+	const s = "a".repeat(26) + "!";
+	assert.throws(RangeError, () => /^(?=a)(a+)+$/.test(s), "test");
+	assert.throws(RangeError, () => /^(?=a)(a+)+$/u.exec(s), "exec (u)");
+	assert.throws(RangeError, () => s.match(/(?=a)(a+)+$/g), "match (g)");
+	assert.throws(RangeError, () => (s + "\u00e9").match(/(?=a)(a+)+$/gu), "match (gu)");
+	assert.throws(RangeError, () => ("b" + s).match(/b|(?=a)(a+)+$/g), "match (g), next match");
+	assert.throws(RangeError, () => ("b" + s + "\u00e9").match(/b|(?=a)(a+)+$/gu), "match (gu), next match");
+	assert.throws(RangeError, () => s.replace(/^(?=a)(a+)+$/, ""), "replace");
+	assert.throws(RangeError, () => s.split(/^(?=a)(a+)+$/), "split");
+	assert.throws(RangeError, () => s.search(/^(?=a)(a+)+$/), "search");
+	assert.throws(RangeError, () => new RegExp("^(?=a)(a+)+$").test(s), "constructor");
+
+	// The runtime stays usable after a timeout.
+	assert.sameValue(/(?=a)a+/.test("aaa"), true, "after timeout");
 	`
-	testScriptWithTestLib(SCRIPT, _undefined, t)
+	vm := New()
+	vm.SetRegexpMatchTimeout(50 * time.Millisecond)
+	vm.testScriptWithTestLib(SCRIPT, _undefined, t)
+}
+
+func TestRegexpMatchTimeoutMessageOmitsInput(t *testing.T) {
+	// regexp2 puts the whole input into its timeout message; it must not reach the script or the logs.
+	vm := New()
+	vm.SetRegexpMatchTimeout(50 * time.Millisecond)
+	_, err := vm.RunString(`/^(?=a)(a+)+$/.test("a".repeat(26) + "secret!")`)
+	if err == nil {
+		t.Fatal("expected a timeout error")
+	}
+	if msg := err.Error(); !strings.HasPrefix(msg, "RangeError: Regular expression match timed out") || strings.Contains(msg, "secret") {
+		t.Fatalf("unexpected error: %s", msg)
+	}
+}
+
+func TestRegexpMatchTimeoutDefaultIsUnlimited(t *testing.T) {
+	// A runtime that did not configure a timeout keeps the previous behaviour.
+	vm := New()
+	v, err := vm.RunString(`/^(?=a)(a+)+$/.test("a".repeat(18) + "!")`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != valueFalse {
+		t.Fatalf("unexpected result: %v", v)
+	}
+}
+
+func TestRegexpMatchTimeoutAffectsExistingLiteral(t *testing.T) {
+	// A regexp literal is compiled into a Program that is not bound to a runtime, so the timeout is applied when the
+	// literal is instantiated. The same compiled program must therefore behave differently in two runtimes.
+	prg := MustCompile("test.js", `/^(?=a)(a+)+$/.test("a".repeat(26) + "!")`, false)
+
+	limited := New()
+	limited.SetRegexpMatchTimeout(50 * time.Millisecond)
+	start := time.Now()
+	_, err := limited.RunProgram(prg)
+	if err == nil {
+		t.Fatal("expected a timeout error")
+	}
+	if ex, ok := err.(*Exception); !ok || !strings.HasPrefix(ex.Error(), "RangeError: ") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("match was not bounded: %v", elapsed)
+	}
+
+	short := MustCompile("short.js", `/^(?=a)(a+)+$/.test("a".repeat(10) + "!")`, false)
+	if v, err := New().RunProgram(short); err != nil || v != valueFalse {
+		t.Fatalf("unlimited runtime: %v %v", v, err)
+	}
+}
+
+func TestRegexpMatchTimeoutCompile(t *testing.T) {
+	// RegExp.prototype.compile() replaces the pattern and must keep the runtime timeout.
+	const SCRIPT = `
+	const re = /a/;
+	re.compile("^(?=a)(a+)+$");
+	assert.throws(RangeError, () => re.test("a".repeat(26) + "!"));
+	`
+	vm := New()
+	vm.SetRegexpMatchTimeout(50 * time.Millisecond)
+	vm.testScriptWithTestLib(SCRIPT, _undefined, t)
 }
 
 func BenchmarkRegexpSplitWithBackRef(b *testing.B) {

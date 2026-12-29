@@ -25,7 +25,7 @@ func (r *Runtime) newRegexpObject(proto *Object) *regexpObject {
 func (r *Runtime) newRegExpp(pattern *regexpPattern, patternStr String, proto *Object) *regexpObject {
 	o := r.newRegexpObject(proto)
 
-	o.pattern = pattern
+	o.pattern = pattern.withTimeout(r.regexpMatchTimeout)
 	o.source = patternStr
 
 	return o
@@ -392,7 +392,7 @@ func (r *Runtime) regexpproto_compile(call FunctionCall) Value {
 		if err != nil {
 			panic(r.newSyntaxError(err.Error(), -1))
 		}
-		this.pattern = pattern
+		this.pattern = pattern.withTimeout(r.regexpMatchTimeout)
 		this.source = source
 	exit:
 		this.setOwnStr("lastIndex", intToValue(0), true)

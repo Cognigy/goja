@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf16"
 )
 
@@ -17,7 +18,7 @@ type regexp2MatchCache struct {
 	posMap []int
 }
 
-// Not goroutine-safe. Use regexp2Wrapper.clone()
+// Not goroutine-safe. Use regexp2Wrapper.clone() or regexp2Wrapper.cloneWithTimeout()
 type regexp2Wrapper struct {
 	rx    *regexp2.Regexp
 	cache *regexp2MatchCache
@@ -65,6 +66,10 @@ type regexpPattern struct {
 
 	regexpWrapper  *regexpWrapper
 	regexp2Wrapper *regexp2Wrapper
+
+	// Upper bound for a single regexp2 match, 0 meaning no limit. It is the one of the runtime that instantiated the
+	// pattern (see withTimeout) and is also applied when the regexp2 wrapper is created later (see createRegexp2).
+	timeout time.Duration
 }
 
 func compileRegexp2(src string, multiline, dotAll, ignoreCase, unicode bool) (*regexp2Wrapper, error) {
@@ -97,6 +102,9 @@ func (p *regexpPattern) createRegexp2() {
 	if err != nil {
 		// At this point the regexp should have been successfully converted to re2, if it fails now, it's a bug.
 		panic(err)
+	}
+	if p.timeout > 0 {
+		rx.rx.MatchTimeout = p.timeout
 	}
 	p.regexp2Wrapper = rx
 }
@@ -184,6 +192,7 @@ func (p *regexpPattern) clone() *regexpPattern {
 		dotAll:     p.dotAll,
 		sticky:     p.sticky,
 		unicode:    p.unicode,
+		timeout:    p.timeout,
 	}
 	if p.regexpWrapper != nil {
 		ret.regexpWrapper = p.regexpWrapper.clone()
@@ -192,6 +201,32 @@ func (p *regexpPattern) clone() *regexpPattern {
 		ret.regexp2Wrapper = p.regexp2Wrapper.clone()
 	}
 	return ret
+}
+
+// withTimeout returns a copy of the pattern whose regexp2 matches are bounded by the given timeout, which is the one
+// of the runtime instantiating the pattern. A non-positive value means no limit, which is the default.
+func (p *regexpPattern) withTimeout(timeout time.Duration) *regexpPattern {
+	if timeout < 0 {
+		timeout = 0
+	}
+	if timeout == p.timeout {
+		return p
+	}
+	ret := p.clone()
+	ret.timeout = timeout
+	if p.regexp2Wrapper != nil {
+		ret.regexp2Wrapper = p.regexp2Wrapper.cloneWithTimeout(timeout)
+	}
+	return ret
+}
+
+// regexpMatchError converts an error returned by regexp2 during a match into a RangeError. regexp2 puts the whole
+// input into its timeout message, which must not end up in error messages and logs, so that message is replaced.
+func regexpMatchError(err error) rangeError {
+	if strings.HasPrefix(err.Error(), "match timeout after ") {
+		return rangeError("Regular expression match timed out")
+	}
+	return rangeError(err.Error())
 }
 
 type regexpObject struct {
@@ -238,7 +273,7 @@ func (r *regexp2Wrapper) findUTF16Cached(s String, start int, doCache bool) (mat
 func (r *regexp2Wrapper) findSubmatchIndexUTF16(s String, start int, doCache bool) (result []int) {
 	match, _, err := r.findUTF16Cached(s, start, doCache)
 	if err != nil {
-		panic(rangeError(err.Error()))
+		panic(regexpMatchError(err))
 	}
 
 	if match == nil {
@@ -303,7 +338,7 @@ func (r *regexp2Wrapper) findUnicodeCached(s String, start int, doCache bool) (m
 func (r *regexp2Wrapper) findSubmatchIndexUnicode(s String, start int, doCache bool) (result []int) {
 	match, posMap, err := r.findUnicodeCached(s, start, doCache)
 	if err != nil {
-		panic(rangeError(err.Error()))
+		panic(regexpMatchError(err))
 	}
 	if match == nil {
 		return
@@ -326,7 +361,7 @@ func (r *regexp2Wrapper) findAllSubmatchIndexUTF16(s String, start, limit int, s
 	wrapped := r.rx
 	match, runes, err := r.findUTF16Cached(s, start, false)
 	if err != nil {
-		panic(rangeError(err.Error()))
+		panic(regexpMatchError(err))
 	}
 	if match == nil {
 		return nil
@@ -364,7 +399,7 @@ func (r *regexp2Wrapper) findAllSubmatchIndexUTF16(s String, start, limit int, s
 		}
 		match, err = wrapped.FindNextMatch(match)
 		if err != nil {
-			panic(rangeError(err.Error()))
+			panic(regexpMatchError(err))
 		}
 	}
 	return results
@@ -416,7 +451,7 @@ func (r *regexp2Wrapper) findAllSubmatchIndexUnicode(s unicodeString, start, lim
 	results := make([][]int, 0, limit)
 	match, posMap, err := r.findUnicodeCached(s, start, false)
 	if err != nil {
-		panic(rangeError(err.Error()))
+		panic(regexpMatchError(err))
 	}
 	for match != nil {
 		groups := match.Groups()
@@ -443,7 +478,7 @@ func (r *regexp2Wrapper) findAllSubmatchIndexUnicode(s unicodeString, start, lim
 		results = append(results, result)
 		match, err = wrapped.FindNextMatch(match)
 		if err != nil {
-			panic(rangeError(err.Error()))
+			panic(regexpMatchError(err))
 		}
 	}
 	return results
@@ -464,6 +499,21 @@ func (r *regexp2Wrapper) clone() *regexp2Wrapper {
 	return &regexp2Wrapper{
 		rx: r.rx,
 	}
+}
+
+// cloneWithTimeout returns a wrapper whose matches are bounded by the given timeout, 0 meaning no limit. A compiled
+// regexp2 expression is immutable apart from MatchTimeout, so a shallow copy shares the compiled program and the
+// runner cache lock while carrying its own timeout.
+func (r *regexp2Wrapper) cloneWithTimeout(timeout time.Duration) *regexp2Wrapper {
+	if timeout <= 0 {
+		timeout = regexp2.DefaultMatchTimeout
+	}
+	if r.rx.MatchTimeout == timeout {
+		return r.clone()
+	}
+	rx := *r.rx
+	rx.MatchTimeout = timeout
+	return &regexp2Wrapper{rx: &rx}
 }
 
 func (r *regexpWrapper) findAllSubmatchIndex(s string, limit int, sticky bool) (results [][]int) {
