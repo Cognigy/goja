@@ -13,16 +13,19 @@ func TestMarshalJSONWithLimit(t *testing.T) {
 		script string
 		fits   bool
 	}{
-		"small object":       {`({a: [1, "b", null], t: new Uint8Array(3)})`, true},
-		"long string":        {`"a".repeat(2000)`, false},
-		"nested string":      {`({a: "a".repeat(2000)})`, false},
-		"escaped string":     {`"\u0001".repeat(500)`, false},
-		"long key":           {`({["k".repeat(2000)]: 1})`, false},
-		"many elements":      {`new Array(2000).fill(1)`, false},
-		"huge sparse array":  {`var a = []; a.length = 4e9; a`, false},
-		"large typed array":  {`new Uint8Array(1000)`, false},
-		"exactly at limit":   {`"a".repeat(1022)`, true},
-		"one over the limit": {`"a".repeat(1023)`, false},
+		"small object":      {`({a: [1, "b", null], t: new Uint8Array(3)})`, true},
+		"long string":       {`"a".repeat(2000)`, false},
+		"nested string":     {`({a: "a".repeat(2000)})`, false},
+		"escaped string":    {`"\u0001".repeat(500)`, false},
+		"long key":          {`({["k".repeat(2000)]: 1})`, false},
+		"many elements":     {`new Array(2000).fill(1)`, false},
+		"huge sparse array": {`var a = []; a.length = 4e9; a`, false},
+		"large typed array": {`new Uint8Array(1000)`, false},
+		// {"0":0,...} of 100 elements is 691 bytes, which fits alone but not after the string
+		"typed array":              {`new Uint8Array(100)`, true},
+		"typed array after output": {`["a".repeat(400), new Uint8Array(100)]`, false},
+		"exactly at limit":         {`"a".repeat(1022)`, true},
+		"one over the limit":       {`"a".repeat(1023)`, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := New()
@@ -65,10 +68,11 @@ func TestMarshalJSONWithLimitRejectsTypedArrayBeforeListingKeys(t *testing.T) {
 
 func TestMarshalJSONWithLimitRejectsBeforeBuilding(t *testing.T) {
 	for name, script := range map[string]string{
-		"a long string":         `"a".repeat(64 << 20)`,
-		"a long key":            `({["a".repeat(64 << 20)]: 1})`,
-		"a proxied typed array": `new Proxy(new Uint8Array(8 << 20), {})`,
-		"a twice proxied one":   `new Proxy(new Proxy(new Uint8Array(8 << 20), {}), {})`,
+		"a long string":           `"a".repeat(64 << 20)`,
+		"a long key":              `({["a".repeat(64 << 20)]: 1})`,
+		"a proxied typed array":   `new Proxy(new Uint8Array(8 << 20), {})`,
+		"a proxied String object": `new Proxy(new String("a".repeat(8 << 20)), {})`,
+		"a twice proxied one":     `new Proxy(new Proxy(new Uint8Array(8 << 20), {}), {})`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := New()
@@ -183,7 +187,7 @@ func TestMarshalJSONWithLimitChecksBeforeCopying(t *testing.T) {
 		"a non-ASCII Go string": {func(r *Runtime) Value { return r.ToValue(strings.Repeat("ü", 4<<20)) }, 1 << 20},
 		"a string that grows when escaped": {func(r *Runtime) Value {
 			return r.ToValue(strings.Repeat("\x01", 1<<20))
-		}, 8 << 20},
+		}, 9 << 20},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := New()
@@ -207,5 +211,19 @@ func TestMarshalJSONWithLimitChecksBeforeCopying(t *testing.T) {
 func TestMinTypedArrayJSONLengthDoesNotOverflow(t *testing.T) {
 	if got := minTypedArrayJSONLength(1<<31 - 1); got <= 1<<32 {
 		t.Fatalf("got %d", got)
+	}
+}
+
+func TestMarshalJSONWithLimitTypedArrayExactlyAtLimit(t *testing.T) {
+	r := New()
+	v, err := r.RunString(`new Uint8Array(100)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exact := int(minTypedArrayJSONLength(100))
+
+	if b, err := r.MarshalJSONWithLimit(v, exact, nil); err != nil || len(b) != exact {
+		t.Fatalf("got %d bytes, error %v", len(b), err)
 	}
 }

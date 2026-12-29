@@ -200,7 +200,8 @@ func stringLength(s String) int {
 	return s.Length()
 }
 
-// minTypedArrayJSONLength is the length of the shortest JSON object a typed array of n elements can be:
+// minTypedArrayJSONLength is the length of the shortest JSON object a typed array (or String object) of n elements
+// can be:
 // {"0":0,"1":0}
 func minTypedArrayJSONLength(n int) int64 {
 	// every element has two quotes, a colon, a value and a comma or closing brace
@@ -232,8 +233,8 @@ func unwrapProxy(o *Object) *Object {
 // and replace may be nil.
 // It returns nil for a value that has no JSON form. JSON.stringify called by a script is not limited.
 //
-// To stop early it counts some output that may be dropped: a typed array is rejected by its length, even if a proxy
-// or the replacer would leave elements out, and a key is counted while its value is still unknown.
+// To stop early it counts some output that may be dropped: a typed array or proxied String object is rejected by its
+// length, even if a proxy or the replacer would leave elements out, and a key is counted while its value is still unknown.
 //
 // With a replacer it runs like a call of JSON.stringify from Go: queued jobs run afterwards, and an interrupt is
 // returned as an error. Without one it runs like MarshalJSON.
@@ -527,9 +528,17 @@ func (ctx *_builtinJSON_stringifyContext) jo(object *Object) {
 		ctx.indent += ctx.gap
 	}
 
-	// before listing the keys: that list takes many times the memory of the typed array itself
-	if a, ok := unwrapProxy(object).self.(*typedArrayObject); ok && ctx.limit > 0 && ctx.propertyList == nil {
-		if minTypedArrayJSONLength(a.length) > int64(ctx.limit-ctx.buf.Len()) {
+	// before listing the keys: that list takes many times the memory of a typed array, or of a String object
+	// behind a proxy
+	if ctx.limit > 0 {
+		var elements int
+		switch o := unwrapProxy(object).self.(type) {
+		case *typedArrayObject:
+			elements = o.length
+		case *stringObject:
+			elements = o.length
+		}
+		if elements > 0 && minTypedArrayJSONLength(elements) > int64(ctx.limit-ctx.buf.Len()) {
 			ctx.fail()
 		}
 	}
