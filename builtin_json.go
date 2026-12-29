@@ -183,23 +183,35 @@ type _builtinJSON_stringifyContext struct {
 // checkLimit throws a RangeError if the output, with extra more bytes, would be over the limit.
 func (ctx *_builtinJSON_stringifyContext) checkLimit(extra int) {
 	if ctx.limit > 0 && extra > ctx.limit-ctx.buf.Len() {
-		panic(ctx.r.newError(ctx.r.getRangeError(), "JSON output is larger than the limit of %d bytes", ctx.limit))
+		ctx.fail()
 	}
+}
+
+func (ctx *_builtinJSON_stringifyContext) fail() {
+	panic(ctx.r.newError(ctx.r.getRangeError(), "JSON output is larger than the limit of %d bytes", ctx.limit))
+}
+
+// stringLength is a lower bound on the bytes a string takes in JSON, without converting a Go string that goja has
+// not scanned yet: scanning can copy it.
+func stringLength(s String) int {
+	if imported, ok := s.(*importedString); ok && !imported.scanned {
+		return len(imported.s)
+	}
+	return s.Length()
 }
 
 // minTypedArrayJSONLength is the length of the shortest JSON object a typed array of n elements can be:
 // {"0":0,"1":0}
-func minTypedArrayJSONLength(n int) int {
+func minTypedArrayJSONLength(n int) int64 {
 	// every element has two quotes, a colon, a value and a comma or closing brace
-	length := 1 + 5*n
-	for digits, first := 1, 0; first < n; digits++ {
-		next := int(math.Pow10(digits))
+	count := int64(n)
+	length := 1 + 5*count
+	for digits, first, next := int64(1), int64(0), int64(10); first < count; digits, first, next = digits+1, next, next*10 {
 		last := next
-		if n < last {
-			last = n
+		if count < last {
+			last = count
 		}
 		length += digits * (last - first)
-		first = next
 	}
 	return length
 }
@@ -216,12 +228,19 @@ func unwrapProxy(o *Object) *Object {
 }
 
 // MarshalJSONWithLimit is JSON.stringify(v, replacer), failing with a RangeError once the output would be
-// longer than limit bytes, rather than building it first. A limit of 0 means no limit, and replace may be nil.
+// longer than limit bytes, rather than building it first. A limit of 0 means no limit, a negative one is an error,
+// and replace may be nil.
 // It returns nil for a value that has no JSON form. JSON.stringify called by a script is not limited.
+//
+// To stop early it counts some output that may be dropped: a typed array is rejected by its length, even if a proxy
+// or the replacer would leave elements out, and a key is counted while its value is still unknown.
 //
 // With a replacer it runs like a call of JSON.stringify from Go: queued jobs run afterwards, and an interrupt is
 // returned as an error. Without one it runs like MarshalJSON.
 func (r *Runtime) MarshalJSONWithLimit(v Value, limit int, replace func(Value) Value) ([]byte, error) {
+	if limit < 0 {
+		return nil, fmt.Errorf("goja: negative JSON length limit %d", limit)
+	}
 	ctx := _builtinJSON_stringifyContext{
 		r:     r,
 		limit: limit,
@@ -392,6 +411,7 @@ func (ctx *_builtinJSON_stringifyContext) str(key Value, holder *Object) bool {
 				if err != nil {
 					panic(ctx.r.NewGoError(err))
 				}
+				ctx.checkLimit(len(b))
 				ctx.buf.Write(b)
 				ctx.allAscii = false
 				return true
@@ -423,8 +443,9 @@ func (ctx *_builtinJSON_stringifyContext) str(key Value, holder *Object) bool {
 			ctx.buf.WriteString("false")
 		}
 	case String:
-		// before quoting: each UTF-16 unit is at least one byte of output
-		ctx.checkLimit(value1.Length())
+		if ctx.limit > 0 {
+			ctx.checkLimit(stringLength(value1))
+		}
 		ctx.quote(value1)
 	case valueInt:
 		ctx.buf.WriteString(value.String())
@@ -508,7 +529,9 @@ func (ctx *_builtinJSON_stringifyContext) jo(object *Object) {
 
 	// before listing the keys: that list takes many times the memory of the typed array itself
 	if a, ok := unwrapProxy(object).self.(*typedArrayObject); ok && ctx.limit > 0 && ctx.propertyList == nil {
-		ctx.checkLimit(minTypedArrayJSONLength(a.length))
+		if minTypedArrayJSONLength(a.length) > int64(ctx.limit-ctx.buf.Len()) {
+			ctx.fail()
+		}
 	}
 
 	ctx.buf.WriteByte('{')
@@ -536,7 +559,9 @@ func (ctx *_builtinJSON_stringifyContext) jo(object *Object) {
 			ctx.buf.WriteString(separator)
 		}
 		key := name.toString()
-		ctx.checkLimit(key.Length())
+		if ctx.limit > 0 {
+			ctx.checkLimit(stringLength(key))
+		}
 		ctx.quote(key)
 		if ctx.gap != "" {
 			ctx.buf.WriteString(": ")
@@ -572,6 +597,8 @@ func (ctx *_builtinJSON_stringifyContext) quote(str String) {
 		if err != nil {
 			break
 		}
+		// while quoting: an escape is up to six bytes, so the length check before this is not enough
+		ctx.checkLimit(0)
 		switch r {
 		case '"', '\\':
 			ctx.buf.WriteByte('\\')
