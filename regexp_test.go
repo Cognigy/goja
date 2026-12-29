@@ -2,6 +2,7 @@ package goja
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -46,7 +47,11 @@ func TestRegexpUnicodePropertyEscapeNames(t *testing.T) {
 	assert(/^[\p{Letter}\p{digit}]+$/u.test("abc9"), "in a class");
 	assert(/^\\p{Letter}$/u.test("\\p{Letter}"), "escaped backslash stays a literal");
 	assert.sameValue(/\p{Lowercase_Letter}/u.source, "\\p{Lowercase_Letter}", "source is kept");
-	["\\p{Emoji}", "\\p{Script_Extensions=Greek}", "\\p{Latn}"].forEach(function (pattern) {
+	assert(/^\p{White_Space}$/u.test(" "), "binary property known to Go");
+	[
+		"\\p{Emoji}", "\\p{Alphabetic}", "\\p{Script_Extensions=Greek}", "\\p{Latn}", "\\p{sc=Latn}",
+		"\\p{sc=Lu}", "\\p{gc=Greek}", "\\p{Greek}", "\\p{Other_Alphabetic}", "[\\P{gc=Foo}]", "\\p{}",
+	].forEach(function (pattern) {
 		assert.throws(SyntaxError, function () { new RegExp(pattern, "u"); }, pattern);
 	});
 	assert(/^\p{Letter}$/.test("p{Letter}"), "no u flag: identity escape");
@@ -865,6 +870,60 @@ func TestRegexpMatchTimeoutAffectsExistingLiteral(t *testing.T) {
 	if v, err := New().RunProgram(short); err != nil || v != valueFalse {
 		t.Fatalf("unlimited runtime: %v %v", v, err)
 	}
+}
+
+func TestRegexpGlobalSearchStopsWhenInterrupted(t *testing.T) {
+	// Every match of a global search is bounded by the match timeout on its own, so the search also has to stop
+	// between matches once the runtime is interrupted, or one call could run for (number of matches) * timeout.
+	for _, script := range []string{
+		`s.match(/(?=a)(a+)+$|c/g)`,
+		`s.replace(/(?=a)(a+)+$|c/g, "")`,
+		`s.replace(/(?=a)(a+)+$|c/gu, "")`,
+		`s.split(/(?=a)(a+)+$|c/)`,
+		`class R extends RegExp {}; s.split(new R("(?=a)(a+)+$|c"))`,
+		`class R2 extends RegExp {}; s.match(new R2("(?=a)(a+)+$|c", "g"))`,
+	} {
+		vm := New()
+		vm.SetRegexpMatchTimeout(time.Second)
+		vm.Set("s", strings.Repeat(strings.Repeat("a", 20)+"c", 50))
+		time.AfterFunc(100*time.Millisecond, func() { vm.Interrupt("halt") })
+		start := time.Now()
+		_, err := vm.RunString(script)
+		// Under -race a single match can reach the match timeout first, which stops the call as well.
+		if _, ok := err.(*InterruptedError); !ok && (err == nil || !strings.HasPrefix(err.Error(), "RangeError: Regular expression match timed out")) {
+			t.Fatalf("%s: expected an interrupt, got %v", script, err)
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("%s: not stopped between matches: %v", script, elapsed)
+		}
+	}
+}
+
+func TestRegexpMatchTimeoutConcurrentRuntimes(t *testing.T) {
+	// Runtimes with and without a match timeout share the compiled patterns of one Program. A timed copy must not
+	// share the runner cache of an expression another runtime is matching with (run with -race).
+	prg := MustCompile("test.js", `
+	let n = 0;
+	for (let i = 0; i < 200; i++) {
+		if (/^(?=a)(a+)+b$/.test("aaaab") && "xaab".replace(/(?=a)a+b/g, "") === "x") n++;
+	}
+	n`, false)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			vm := New()
+			if i%2 == 0 {
+				vm.SetRegexpMatchTimeout(time.Second)
+			}
+			v, err := vm.RunProgram(prg)
+			if err != nil || v.ToInteger() != 200 {
+				t.Errorf("runtime %d: %v %v", i, v, err)
+			}
+		}(i)
+	}
+	wg.Wait()
 }
 
 func TestRegexpMatchTimeoutCompile(t *testing.T) {
