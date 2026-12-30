@@ -1,6 +1,7 @@
 package goja
 
 import (
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -1141,4 +1142,58 @@ func BenchmarkRegexpSingleExec(b *testing.B) {
 		f("(?=)test", "aaaaaaaaaaaaaaaaaaaaaaaaa testing 😀", b)
 	})
 
+}
+
+func TestRegexpStickyLastIndexPastEnd(t *testing.T) {
+	vm := New()
+	time.AfterFunc(5*time.Second, func() { vm.Interrupt("sticky search did not return") })
+	v, err := vm.RunString(`
+		[/[ab]/y, /(?=a)[ab]/y, /\p{L}/uy].map(function(re) {
+			re.lastIndex = 5;
+			return "a".replace(re, "x");
+		}).join();
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := v.String(); s != "a,a,a" {
+		t.Fatal(s)
+	}
+}
+
+func TestRegexpInterruptStopsNativeCallbackMatches(t *testing.T) {
+	vm := New()
+	vm.SetRegexpMatchTimeout(200 * time.Millisecond)
+	time.AfterFunc(200*time.Millisecond, func() { vm.Interrupt("deadline") })
+	start := time.Now()
+	_, err := vm.RunString(`
+		var re = /^(?=a)(a+)+$/, s = "a".repeat(40) + "!";
+		for (var i = 0; i < 30; i++) Promise.resolve(s).then(re.test.bind(re));
+	`)
+	var interrupted *InterruptedError
+	if !errors.As(err, &interrupted) {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatal(elapsed)
+	}
+}
+
+func TestRegexpMatchTimeoutAfterIdle(t *testing.T) {
+	const timeout = time.Second
+	vm := New()
+	vm.SetRegexpMatchTimeout(timeout)
+	const script = `/^(?=a)(a+)+$/.test("a".repeat(40) + "!")`
+	if _, err := vm.RunString(script); err == nil {
+		t.Fatal("expected a timeout")
+	}
+	// Long enough for the clock of regexp2 to stop.
+	time.Sleep(3500 * time.Millisecond)
+	start := time.Now()
+	if _, err := vm.RunString(script); err == nil {
+		t.Fatal("expected a timeout")
+	}
+	if elapsed := time.Since(start); elapsed < timeout*9/10 {
+		t.Fatalf("the match timed out early, after %v", elapsed)
+	}
 }
