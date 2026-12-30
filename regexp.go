@@ -339,12 +339,13 @@ func (r *regexp2Wrapper) findUnicodeCached(s String, start int, doCache bool) (m
 		posMap, runes, mappedStart, splitPair = buildPosMap(&lenientUtf16Decoder{utf16Reader: s.utf16Reader()}, s.Length(), start)
 		cache = nil
 	}
+	// Before the rune below is swapped: an interrupt here must not leave the cached runes altered.
+	r.beforeMatch()
 	if splitPair {
 		// temporarily set the rune at mappedStart to the second code point of the pair
 		_, second := utf16.EncodeRune(runes[mappedStart])
 		savedRune, runes[mappedStart] = runes[mappedStart], second
 	}
-	r.beforeMatch()
 	match, err = wrapped.FindRunesMatchStartingAt(runes, mappedStart)
 	if doCache && match != nil && err == nil {
 		if splitPair {
@@ -580,7 +581,7 @@ func (r *regexp2Wrapper) beforeMatch() {
 		}
 		return
 	}
-	// Not 0 or less, which regexp2 would time out at once or never.
+	// Kept positive: regexp2 does not expect a timeout of 0 or less.
 	left := time.Until(deadline)
 	if left < time.Millisecond {
 		left = time.Millisecond
@@ -597,7 +598,7 @@ func (r *regexp2Wrapper) beforeMatch() {
 // only ran past the timeout is a RangeError.
 func (r *regexp2Wrapper) matchFailed(err error) {
 	if r.cutByDeadline {
-		r.vm.Interrupt(r.vm.r.regexpDeadlineReason)
+		r.vm.interruptIfNone(r.vm.r.regexpDeadlineReason)
 	}
 	r.throwIfInterrupted()
 	panic(regexpMatchError(err))

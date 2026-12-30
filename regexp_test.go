@@ -1296,3 +1296,12 @@ func TestRegexpMatchDeadlineCannotBeCaught(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRegexpDeadlineKeepsPendingInterrupt(t *testing.T) {
+	vm := New()
+	vm.vm.Interrupt("host")
+	vm.vm.interruptIfNone("deadline")
+	if v := vm.vm.interruptVal; v != "host" {
+		t.Fatal(v)
+	}
+}

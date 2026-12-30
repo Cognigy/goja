@@ -689,6 +689,16 @@ func (vm *vm) Interrupt(v interface{}) {
 	vm.interruptLock.Unlock()
 }
 
+// interruptIfNone interrupts unless an interrupt is already pending, whose reason it would replace.
+func (vm *vm) interruptIfNone(v interface{}) {
+	vm.interruptLock.Lock()
+	if atomic.LoadUint32(&vm.interrupted) == 0 {
+		vm.interruptVal = v
+		atomic.StoreUint32(&vm.interrupted, 1)
+	}
+	vm.interruptLock.Unlock()
+}
+
 func (vm *vm) ClearInterrupt() {
 	atomic.StoreUint32(&vm.interrupted, 0)
 }

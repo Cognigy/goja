@@ -2484,7 +2484,8 @@ func (r *Runtime) SetRegexpMatchTimeout(timeout time.Duration) {
 // means no deadline.
 //
 // Set it before running the script: expressions created earlier may not be bound by it. It is not safe for
-// concurrent use. regexp2 keeps time in steps of 100ms, so a match may end that much before or after the deadline.
+// concurrent use. regexp2 keeps time in steps of 100ms, and adds one step to each timeout, so a match may run
+// up to about 200ms past the deadline.
 func (r *Runtime) SetRegexpMatchDeadline(deadline time.Time, reason interface{}) {
 	r.regexpMatchDeadline, r.regexpDeadlineReason = deadline, reason
 }
