@@ -5,7 +5,6 @@ import (
 	"github.com/dop251/goja/parser"
 	"regexp"
 	"strings"
-	"sync/atomic"
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -196,7 +195,6 @@ var generalCategoryShortNames = map[string]string{
 	"Surrogate": "Cs",
 }
 
-// generalCategories holds the short General_Category values.
 var generalCategories = func() map[string]bool {
 	m := make(map[string]bool, len(generalCategoryShortNames))
 	for _, short := range generalCategoryShortNames {
@@ -425,7 +423,9 @@ func (r *Runtime) newRegExp(patternVal, flagsVal Value, proto *Object) *regexpOb
 		if obj, ok := patternVal.(*Object); ok {
 			if rx, ok := obj.self.(*regexpObject); ok {
 				if flagsVal == nil || flagsVal == _undefined {
-					return rx.clone()
+					c := rx.clone()
+					c.pattern = c.pattern.forRuntime(r)
+					return c
 				} else {
 					return r._newRegExp(rx.source, flagsVal.toString().String(), proto)
 				}
@@ -485,7 +485,7 @@ func (r *Runtime) regexpproto_compile(call FunctionCall) Value {
 				if flagsVal != _undefined {
 					panic(r.NewTypeError("Cannot supply flags when constructing one RegExp from another"))
 				}
-				this.pattern = p.pattern
+				this.pattern = p.pattern.forRuntime(r)
 				this.source = p.source
 				goto exit
 			}
@@ -783,13 +783,6 @@ func (r *Runtime) regexpproto_getFlags(call FunctionCall) Value {
 	return asciiString(sb.String())
 }
 
-// interruptPending reports whether the runtime has been interrupted. Loops in builtins that run one regular expression
-// match per iteration check it, because the runtime only checks it between instructions and every match has its own
-// timeout (see SetRegexpMatchTimeout).
-func (r *Runtime) interruptPending() bool {
-	return atomic.LoadUint32(&r.vm.interrupted) != 0
-}
-
 func (r *Runtime) regExpExec(execFn func(FunctionCall) Value, rxObj *Object, arg Value) Value {
 	res := execFn(FunctionCall{
 		This:      rxObj,
@@ -812,7 +805,9 @@ func (r *Runtime) getGlobalRegexpMatches(rxObj *Object, s String, fullUnicode bo
 		panic(r.NewTypeError("exec is not a function"))
 	}
 	var a []Value
-	for !r.interruptPending() {
+	for {
+		// Every match has its own timeout, and a native exec runs no instruction.
+		r.vm.throwIfInterrupted()
 		res := r.regExpExec(execFn, rxObj, s)
 		if res == _null {
 			break
@@ -1039,7 +1034,8 @@ func (r *Runtime) regexpproto_stdSplitterGeneric(splitter *Object, s String, lim
 	}
 
 	q := p
-	for q < size && !r.interruptPending() {
+	for q < size {
+		r.vm.throwIfInterrupted()
 		splitter.self.setOwnStr("lastIndex", intToValue(int64(q)), true)
 		z := r.regExpExec(execFn, splitter, s)
 		if z == _null {

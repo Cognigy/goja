@@ -206,6 +206,9 @@ type Runtime struct {
 
 	// Upper bound for a single regexp2 match, 0 meaning no limit. See SetRegexpMatchTimeout.
 	regexpMatchTimeout time.Duration
+	// When regexp2 matches are given up, zero meaning never. See SetRegexpMatchDeadline.
+	regexpMatchDeadline  time.Time
+	regexpDeadlineReason interface{}
 }
 
 type StackFrame struct {
@@ -2473,6 +2476,17 @@ func (r *Runtime) SetMaxCallStackSize(size int) {
 // from the vm goroutine or when the vm is not running.
 func (r *Runtime) SetRegexpMatchTimeout(timeout time.Duration) {
 	r.regexpMatchTimeout = timeout
+}
+
+// SetRegexpMatchDeadline sets a time at which regular expression matches evaluated by regexp2 are given up: a
+// match started late gets only what is left, not the whole match timeout. A match given up at the deadline
+// interrupts the script as Interrupt(reason) would, without depending on a timer of the caller's. The zero time
+// means no deadline.
+//
+// Set it before running the script: expressions created earlier may not be bound by it. It is not safe for
+// concurrent use. regexp2 keeps time in steps of 100ms, so a match may end that much before or after the deadline.
+func (r *Runtime) SetRegexpMatchDeadline(deadline time.Time, reason interface{}) {
+	r.regexpMatchDeadline, r.regexpDeadlineReason = deadline, reason
 }
 
 // New is an equivalent of the 'new' operator allowing to call it directly from Go.

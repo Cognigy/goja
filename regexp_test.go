@@ -837,7 +837,7 @@ func TestRegexpMatchTimeoutMessageOmitsInput(t *testing.T) {
 }
 
 func TestRegexpMatchTimeoutDefaultIsUnlimited(t *testing.T) {
-	// A runtime that did not configure a timeout keeps the previous behaviour.
+	// There is no timeout by default.
 	vm := New()
 	v, err := vm.RunString(`/^(?=a)(a+)+$/.test("a".repeat(18) + "!")`)
 	if err != nil {
@@ -1195,5 +1195,104 @@ func TestRegexpMatchTimeoutAfterIdle(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed < timeout*9/10 {
 		t.Fatalf("the match timed out early, after %v", elapsed)
+	}
+}
+
+func TestRegexpUnicodeReplaceOnce(t *testing.T) {
+	v, err := New().RunString(`"éé".replace(/\p{L}/u, "x")`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := v.String(); s != "xé" {
+		t.Fatal(s)
+	}
+}
+
+func TestRegexpLongCategoryNames(t *testing.T) {
+	v, err := New().RunString(`[
+		/\p{Cased_Letter}/u.test("a"), /\p{LC}/u.test("A"), !/\p{LC}/u.test("1"),
+		/\p{Unassigned}/u.test("\u0378"), /\p{Cn}/u.test("\u0378"), !/\p{Cn}/u.test("a")
+	].join()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := v.String(); s != "true,true,true,true,true,true" {
+		t.Fatal(s)
+	}
+}
+
+func TestRegexpMatchDeadline(t *testing.T) {
+	vm := New()
+	vm.SetRegexpMatchTimeout(5 * time.Second)
+	vm.SetRegexpMatchDeadline(time.Now().Add(300*time.Millisecond), "deadline")
+	start := time.Now()
+	_, err := vm.RunString(`/^(?=a)(a+)+$/.test("a".repeat(40) + "!")`)
+	if err == nil {
+		t.Fatal("expected a timeout")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatal(elapsed)
+	}
+}
+
+// A single native reaction runs no instruction after the match, so the match itself must report the interrupt.
+func TestRegexpTimedOutMatchReportsInterrupt(t *testing.T) {
+	for name, script := range map[string]string{
+		"promise reaction": `Promise.resolve("a".repeat(40) + "!").then(re.test.bind(re)); 42`,
+		"replace":          `try { ("a".repeat(40) + "!").replace(re, "x") } catch (e) {}`,
+		"global":           `Promise.resolve("aaaa " + "a".repeat(40) + "!").then(function(s) { return s.match(/(?=a)(a+)+$/g) }); 42`,
+	} {
+		vm := New()
+		vm.SetRegexpMatchDeadline(time.Now().Add(400*time.Millisecond), "deadline")
+		timer := time.AfterFunc(200*time.Millisecond, func() { vm.Interrupt("deadline") })
+		_, err := vm.RunString(`var re = /^(?=a)(a+)+$/; ` + script)
+		timer.Stop()
+		var interrupted *InterruptedError
+		if !errors.As(err, &interrupted) {
+			t.Fatal(name, err)
+		}
+	}
+}
+
+func TestRegexpCopiesAreBoundByTheCurrentTimeout(t *testing.T) {
+	for name, script := range map[string]string{
+		"constructor": `new RegExp(re)`,
+		"compile":     `/x/.compile(re)`,
+	} {
+		vm := New()
+		if _, err := vm.RunString(`var re = /^(?=a)(a+)+$/`); err != nil {
+			t.Fatal(err)
+		}
+		vm.SetRegexpMatchTimeout(200 * time.Millisecond)
+		timer := time.AfterFunc(5*time.Second, func() { vm.Interrupt("not bounded") })
+		_, err := vm.RunString(script + `.test("a".repeat(40) + "!")`)
+		timer.Stop()
+		var exception *Exception
+		if !errors.As(err, &exception) {
+			t.Fatal(name, err)
+		}
+	}
+}
+
+func TestRegexpMatchDeadlineCleared(t *testing.T) {
+	vm := New()
+	vm.SetRegexpMatchDeadline(time.Now(), "deadline")
+	if _, err := vm.RunString(`var re = /^(?=a)(a+)+$/; re.test("a")`); err != nil {
+		t.Fatal(err)
+	}
+	vm.SetRegexpMatchDeadline(time.Time{}, nil)
+	if _, err := vm.RunString(`re.test("a".repeat(22) + "!")`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// No Interrupt is called, as when the caller's timer is late.
+func TestRegexpMatchDeadlineCannotBeCaught(t *testing.T) {
+	vm := New()
+	vm.SetRegexpMatchDeadline(time.Now().Add(200*time.Millisecond), "late")
+	_, err := vm.RunString(`try { /^(?=a)(a+)+$/.test("a".repeat(40) + "!") } catch (e) {} 42`)
+	var interrupted *InterruptedError
+	if !errors.As(err, &interrupted) || interrupted.Value() != "late" {
+		t.Fatal(err)
 	}
 }
