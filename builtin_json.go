@@ -217,7 +217,8 @@ func minTypedArrayJSONLength(n int) int64 {
 	return length
 }
 
-// unwrapProxy returns the object behind any number of proxies.
+// unwrapProxy looks through proxies to the object whose size decides the output.
+// A revoked proxy has no target and is returned as is, for the walk to report.
 func unwrapProxy(o *Object) *Object {
 	for {
 		p, ok := o.self.(*proxyObject)
