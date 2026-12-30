@@ -5,6 +5,7 @@ import (
 	"github.com/dop251/goja/parser"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -25,7 +26,7 @@ func (r *Runtime) newRegexpObject(proto *Object) *regexpObject {
 func (r *Runtime) newRegExpp(pattern *regexpPattern, patternStr String, proto *Object) *regexpObject {
 	o := r.newRegexpObject(proto)
 
-	o.pattern = pattern
+	o.pattern = pattern.forRuntime(r)
 	o.source = patternStr
 
 	return o
@@ -178,6 +179,110 @@ func escapeInvalidUtf16(s String) string {
 	return s.String()
 }
 
+// generalCategoryShortNames maps the long ECMAScript General_Category values (and their aliases) to the short names,
+// which are the only ones regexp2 v1 knows.
+var generalCategoryShortNames = map[string]string{
+	"Letter": "L", "Cased_Letter": "LC", "Uppercase_Letter": "Lu", "Lowercase_Letter": "Ll", "Titlecase_Letter": "Lt",
+	"Modifier_Letter": "Lm", "Other_Letter": "Lo",
+	"Mark": "M", "Combining_Mark": "M", "Spacing_Mark": "Mc", "Enclosing_Mark": "Me", "Nonspacing_Mark": "Mn",
+	"Number": "N", "Decimal_Number": "Nd", "digit": "Nd", "Letter_Number": "Nl", "Other_Number": "No",
+	"Punctuation": "P", "punct": "P", "Connector_Punctuation": "Pc", "Dash_Punctuation": "Pd",
+	"Close_Punctuation": "Pe", "Final_Punctuation": "Pf", "Initial_Punctuation": "Pi", "Other_Punctuation": "Po",
+	"Open_Punctuation": "Ps",
+	"Symbol":           "S", "Currency_Symbol": "Sc", "Modifier_Symbol": "Sk", "Math_Symbol": "Sm", "Other_Symbol": "So",
+	"Separator": "Z", "Line_Separator": "Zl", "Paragraph_Separator": "Zp", "Space_Separator": "Zs",
+	"Other": "C", "Control": "Cc", "cntrl": "Cc", "Format": "Cf", "Unassigned": "Cn", "Private_Use": "Co",
+	"Surrogate": "Cs",
+}
+
+var generalCategories = func() map[string]bool {
+	m := make(map[string]bool, len(generalCategoryShortNames))
+	for _, short := range generalCategoryShortNames {
+		m[short] = true
+	}
+	return m
+}()
+
+// binaryUnicodeProperties holds the ECMAScript binary properties that Go's unicode tables (and so regexp2 v1) have
+// under the same name. The others, e.g. Alphabetic, Emoji or ID_Start, are rejected.
+var binaryUnicodeProperties = func() map[string]bool {
+	m := make(map[string]bool)
+	for _, name := range []string{
+		"ASCII_Hex_Digit", "Bidi_Control", "Dash", "Deprecated", "Diacritic", "Extender", "Hex_Digit",
+		"IDS_Binary_Operator", "IDS_Trinary_Operator", "Ideographic", "Join_Control", "Logical_Order_Exception",
+		"Noncharacter_Code_Point", "Pattern_Syntax", "Pattern_White_Space", "Quotation_Mark", "Radical",
+		"Regional_Indicator", "Sentence_Terminal", "Soft_Dotted", "Terminal_Punctuation", "Unified_Ideograph",
+		"Variation_Selector", "White_Space",
+	} {
+		if _, ok := unicode.Properties[name]; ok {
+			m[name] = true
+		}
+	}
+	return m
+}()
+
+// unicodePropertyName returns the name regexp2 v1 knows for the body of a \p{...} escape, or false if ECMAScript
+// rejects the body or regexp2 v1 cannot match it as ECMAScript would. regexp2 looks scripts, categories and Go's
+// own properties up in one table, so it would otherwise accept e.g. \p{sc=Lu} or \p{Other_Alphabetic}.
+func unicodePropertyName(name string) (string, bool) {
+	key, value, found := strings.Cut(name, "=")
+	if !found {
+		if short, ok := generalCategoryShortNames[name]; ok {
+			return short, true
+		}
+		return name, generalCategories[name] || binaryUnicodeProperties[name]
+	}
+	switch key {
+	case "General_Category", "gc":
+		if short, ok := generalCategoryShortNames[value]; ok {
+			return short, true
+		}
+		return value, generalCategories[value]
+	case "Script", "sc":
+		// Go only knows the long script names, so the short aliases (e.g. Latn) are rejected.
+		_, ok := unicode.Scripts[value]
+		return value, ok && !generalCategories[value]
+	}
+	// Other keys, e.g. Script_Extensions, are not supported.
+	return name, false
+}
+
+// normalizeUnicodePropertyEscapes rewrites the bodies of \p{...} and \P{...} into the names regexp2 v1 knows: long
+// General_Category names and the "General_Category=" / "gc=" and "Script=" / "sc=" forms become the short names. A body
+// ECMAScript rejects, or one regexp2 v1 cannot match as ECMAScript would, is a SyntaxError (see unicodePropertyName).
+func normalizeUnicodePropertyEscapes(pattern string) (string, error) {
+	if !strings.Contains(pattern, `\p{`) && !strings.Contains(pattern, `\P{`) {
+		return pattern, nil
+	}
+	var sb strings.Builder
+	sb.Grow(len(pattern))
+	for i := 0; i < len(pattern); i++ {
+		if pattern[i] != '\\' || i+1 >= len(pattern) {
+			sb.WriteByte(pattern[i])
+			continue
+		}
+		if next := pattern[i+1]; (next == 'p' || next == 'P') && i+2 < len(pattern) && pattern[i+2] == '{' {
+			if end := strings.IndexByte(pattern[i+3:], '}'); end >= 0 {
+				body := pattern[i+3 : i+3+end]
+				name, ok := unicodePropertyName(body)
+				if !ok {
+					return "", fmt.Errorf("Invalid regular expression: /%s/: Invalid property name \\%c{%s}", pattern, next, body)
+				}
+				sb.WriteString(pattern[i : i+3])
+				sb.WriteString(name)
+				sb.WriteByte('}')
+				i += 3 + end
+				continue
+			}
+		}
+		// Copy the escaped character as well, so that an escaped backslash is not taken for the start of an escape.
+		sb.WriteByte(pattern[i])
+		sb.WriteByte(pattern[i+1])
+		i++
+	}
+	return sb.String(), nil
+}
+
 func compileRegexpFromValueString(patternStr String, flags string) (*regexpPattern, error) {
 	return compileRegexp(escapeInvalidUtf16(patternStr), flags)
 }
@@ -236,7 +341,10 @@ func compileRegexp(patternStr, flags string) (p *regexpPattern, err error) {
 	}
 
 	if unicode {
-		patternStr = convertRegexpToUnicode(patternStr)
+		patternStr, err = normalizeUnicodePropertyEscapes(convertRegexpToUnicode(patternStr))
+		if err != nil {
+			return
+		}
 	} else {
 		patternStr = convertRegexpToUtf16(patternStr)
 	}
@@ -315,7 +423,9 @@ func (r *Runtime) newRegExp(patternVal, flagsVal Value, proto *Object) *regexpOb
 		if obj, ok := patternVal.(*Object); ok {
 			if rx, ok := obj.self.(*regexpObject); ok {
 				if flagsVal == nil || flagsVal == _undefined {
-					return rx.clone()
+					c := rx.clone()
+					c.pattern = c.pattern.forRuntime(r)
+					return c
 				} else {
 					return r._newRegExp(rx.source, flagsVal.toString().String(), proto)
 				}
@@ -375,7 +485,7 @@ func (r *Runtime) regexpproto_compile(call FunctionCall) Value {
 				if flagsVal != _undefined {
 					panic(r.NewTypeError("Cannot supply flags when constructing one RegExp from another"))
 				}
-				this.pattern = p.pattern
+				this.pattern = p.pattern.forRuntime(r)
 				this.source = p.source
 				goto exit
 			}
@@ -392,7 +502,7 @@ func (r *Runtime) regexpproto_compile(call FunctionCall) Value {
 		if err != nil {
 			panic(r.newSyntaxError(err.Error(), -1))
 		}
-		this.pattern = pattern
+		this.pattern = pattern.forRuntime(r)
 		this.source = source
 	exit:
 		this.setOwnStr("lastIndex", intToValue(0), true)
@@ -696,6 +806,8 @@ func (r *Runtime) getGlobalRegexpMatches(rxObj *Object, s String, fullUnicode bo
 	}
 	var a []Value
 	for {
+		// Every match has its own timeout, and a native exec runs no instruction.
+		r.vm.throwIfInterrupted()
 		res := r.regExpExec(execFn, rxObj, s)
 		if res == _null {
 			break
@@ -923,6 +1035,7 @@ func (r *Runtime) regexpproto_stdSplitterGeneric(splitter *Object, s String, lim
 
 	q := p
 	for q < size {
+		r.vm.throwIfInterrupted()
 		splitter.self.setOwnStr("lastIndex", intToValue(int64(q)), true)
 		z := r.regExpExec(execFn, splitter, s)
 		if z == _null {

@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
+	"time"
 	"unicode/utf16"
 )
 
@@ -17,10 +19,21 @@ type regexp2MatchCache struct {
 	posMap []int
 }
 
-// Not goroutine-safe. Use regexp2Wrapper.clone()
+// Not goroutine-safe. Use regexp2Wrapper.clone() or regexp2Wrapper.cloneForRuntime()
 type regexp2Wrapper struct {
-	rx    *regexp2.Regexp
-	cache *regexp2MatchCache
+	rx *regexp2.Regexp
+	// A copy of rx taken right after compiling, which is never used for matching. cloneForRuntime copies it instead of
+	// rx, because a copy of a regexp2.Regexp that is in use would share its runner cache without the lock.
+	template *regexp2.Regexp
+	// The vm of the runtime the wrapper belongs to, whose interrupt flag is checked before every match.
+	vm *vm
+	// The runtime's match timeout, and whether rx is this wrapper's own copy, so that its MatchTimeout may be
+	// changed from match to match (see beforeMatch).
+	timeout time.Duration
+	owned   bool
+	// Whether the match deadline, not the timeout, limits the match in progress.
+	cutByDeadline bool
+	cache         *regexp2MatchCache
 }
 
 type regexpWrapper regexp.Regexp
@@ -65,6 +78,12 @@ type regexpPattern struct {
 
 	regexpWrapper  *regexpWrapper
 	regexp2Wrapper *regexp2Wrapper
+
+	// Upper bound for a single regexp2 match, 0 meaning no limit, and the vm of the runtime that
+	// instantiated the pattern (see forRuntime). Both are also applied when the regexp2 wrapper is created later
+	// (see createRegexp2).
+	timeout time.Duration
+	vm      *vm
 }
 
 func compileRegexp2(src string, multiline, dotAll, ignoreCase, unicode bool) (*regexp2Wrapper, error) {
@@ -86,7 +105,8 @@ func compileRegexp2(src string, multiline, dotAll, ignoreCase, unicode bool) (*r
 		return nil, fmt.Errorf("Invalid regular expression (regexp2): %s (%v)", src, err1)
 	}
 
-	return &regexp2Wrapper{rx: regexp2Pattern}, nil
+	template := *regexp2Pattern
+	return &regexp2Wrapper{rx: regexp2Pattern, template: &template}, nil
 }
 
 func (p *regexpPattern) createRegexp2() {
@@ -98,6 +118,13 @@ func (p *regexpPattern) createRegexp2() {
 		// At this point the regexp should have been successfully converted to re2, if it fails now, it's a bug.
 		panic(err)
 	}
+	if p.timeout > 0 {
+		rx.rx.MatchTimeout = p.timeout
+	}
+	rx.vm = p.vm
+	rx.timeout = p.timeout
+	// Freshly compiled, so nothing else uses it.
+	rx.owned = true
 	p.regexp2Wrapper = rx
 }
 
@@ -184,6 +211,8 @@ func (p *regexpPattern) clone() *regexpPattern {
 		dotAll:     p.dotAll,
 		sticky:     p.sticky,
 		unicode:    p.unicode,
+		timeout:    p.timeout,
+		vm:         p.vm,
 	}
 	if p.regexpWrapper != nil {
 		ret.regexpWrapper = p.regexpWrapper.clone()
@@ -192,6 +221,37 @@ func (p *regexpPattern) clone() *regexpPattern {
 		ret.regexp2Wrapper = p.regexp2Wrapper.clone()
 	}
 	return ret
+}
+
+// forRuntime returns a copy of the pattern bound to the runtime instantiating it: its regexp2 matches are bounded by
+// the runtime's match timeout (a non-positive value means no limit, which is the default), and no further match is
+// started once the runtime is interrupted.
+func (p *regexpPattern) forRuntime(r *Runtime) *regexpPattern {
+	timeout := r.regexpMatchTimeout
+	if timeout < 0 {
+		timeout = 0
+	}
+	// A deadline changes MatchTimeout between matches, which only a copy of the runtime's own allows.
+	owned := p.regexp2Wrapper == nil || p.regexp2Wrapper.owned
+	if timeout == p.timeout && r.vm == p.vm && (r.regexpMatchDeadline.IsZero() || owned) {
+		return p
+	}
+	ret := p.clone()
+	ret.timeout = timeout
+	ret.vm = r.vm
+	if p.regexp2Wrapper != nil {
+		ret.regexp2Wrapper = p.regexp2Wrapper.cloneForRuntime(timeout, r.vm)
+	}
+	return ret
+}
+
+// regexpMatchError converts an error returned by regexp2 during a match into a RangeError. regexp2 puts the whole
+// input into its timeout message, which must not end up in error messages and logs, so that message is replaced.
+func regexpMatchError(err error) rangeError {
+	if strings.HasPrefix(err.Error(), "match timeout after ") {
+		return rangeError("Regular expression match timed out")
+	}
+	return rangeError(err.Error())
 }
 
 type regexpObject struct {
@@ -203,6 +263,11 @@ type regexpObject struct {
 }
 
 func (r *regexp2Wrapper) findSubmatchIndex(s String, start int, fullUnicode, doCache bool) (result []int) {
+	r.throwIfInterrupted()
+	// regexp2 never returns from a sticky search that starts past the end of the input.
+	if start > s.Length() {
+		return nil
+	}
 	if fullUnicode {
 		return r.findSubmatchIndexUnicode(s, start, doCache)
 	}
@@ -210,6 +275,7 @@ func (r *regexp2Wrapper) findSubmatchIndex(s String, start int, fullUnicode, doC
 }
 
 func (r *regexp2Wrapper) findUTF16Cached(s String, start int, doCache bool) (match *regexp2.Match, runes []rune, err error) {
+	r.beforeMatch()
 	wrapped := r.rx
 	cache := r.cache
 	if cache != nil && cache.posMap == nil && cache.target.SameAs(s) {
@@ -238,7 +304,7 @@ func (r *regexp2Wrapper) findUTF16Cached(s String, start int, doCache bool) (mat
 func (r *regexp2Wrapper) findSubmatchIndexUTF16(s String, start int, doCache bool) (result []int) {
 	match, _, err := r.findUTF16Cached(s, start, doCache)
 	if err != nil {
-		return
+		r.matchFailed(err)
 	}
 
 	if match == nil {
@@ -273,6 +339,8 @@ func (r *regexp2Wrapper) findUnicodeCached(s String, start int, doCache bool) (m
 		posMap, runes, mappedStart, splitPair = buildPosMap(&lenientUtf16Decoder{utf16Reader: s.utf16Reader()}, s.Length(), start)
 		cache = nil
 	}
+	// Before the rune below is swapped: an interrupt here must not leave the cached runes altered.
+	r.beforeMatch()
 	if splitPair {
 		// temporarily set the rune at mappedStart to the second code point of the pair
 		_, second := utf16.EncodeRune(runes[mappedStart])
@@ -302,7 +370,10 @@ func (r *regexp2Wrapper) findUnicodeCached(s String, start int, doCache bool) (m
 
 func (r *regexp2Wrapper) findSubmatchIndexUnicode(s String, start int, doCache bool) (result []int) {
 	match, posMap, err := r.findUnicodeCached(s, start, doCache)
-	if match == nil || err != nil {
+	if err != nil {
+		r.matchFailed(err)
+	}
+	if match == nil {
 		return
 	}
 
@@ -322,7 +393,10 @@ func (r *regexp2Wrapper) findSubmatchIndexUnicode(s String, start int, doCache b
 func (r *regexp2Wrapper) findAllSubmatchIndexUTF16(s String, start, limit int, sticky bool) [][]int {
 	wrapped := r.rx
 	match, runes, err := r.findUTF16Cached(s, start, false)
-	if match == nil || err != nil {
+	if err != nil {
+		r.matchFailed(err)
+	}
+	if match == nil {
 		return nil
 	}
 	if limit < 0 {
@@ -356,9 +430,10 @@ func (r *regexp2Wrapper) findAllSubmatchIndexUTF16(s String, start, limit int, s
 		if limit <= 0 {
 			break
 		}
+		r.beforeMatch()
 		match, err = wrapped.FindNextMatch(match)
 		if err != nil {
-			return nil
+			r.matchFailed(err)
 		}
 	}
 	return results
@@ -410,7 +485,7 @@ func (r *regexp2Wrapper) findAllSubmatchIndexUnicode(s unicodeString, start, lim
 	results := make([][]int, 0, limit)
 	match, posMap, err := r.findUnicodeCached(s, start, false)
 	if err != nil {
-		return nil
+		r.matchFailed(err)
 	}
 	for match != nil {
 		groups := match.Groups()
@@ -435,15 +510,25 @@ func (r *regexp2Wrapper) findAllSubmatchIndexUnicode(s unicodeString, start, lim
 		}
 
 		results = append(results, result)
+		limit--
+		if limit <= 0 {
+			break
+		}
+		r.beforeMatch()
 		match, err = wrapped.FindNextMatch(match)
 		if err != nil {
-			return nil
+			r.matchFailed(err)
 		}
 	}
 	return results
 }
 
 func (r *regexp2Wrapper) findAllSubmatchIndex(s String, start, limit int, sticky, fullUnicode bool) [][]int {
+	r.throwIfInterrupted()
+	// regexp2 never returns from a sticky search that starts past the end of the input.
+	if start > s.Length() {
+		return nil
+	}
 	a, u := devirtualizeString(s)
 	if u != nil {
 		if fullUnicode {
@@ -456,8 +541,86 @@ func (r *regexp2Wrapper) findAllSubmatchIndex(s String, start, limit int, sticky
 
 func (r *regexp2Wrapper) clone() *regexp2Wrapper {
 	return &regexp2Wrapper{
-		rx: r.rx,
+		rx:       r.rx,
+		template: r.template,
+		vm:       r.vm,
 	}
+}
+
+// cloneForRuntime returns a wrapper whose matches are bounded by the given timeout (0 meaning no limit) and which
+// checks the interrupt flag of the given vm before every match. A compiled regexp2 expression is immutable
+// apart from MatchTimeout and its runner cache, so a different timeout is served by a copy of the never matched
+// template: it shares the compiled program and starts with an empty runner cache of its own.
+func (r *regexp2Wrapper) cloneForRuntime(timeout time.Duration, vm *vm) *regexp2Wrapper {
+	if timeout <= 0 {
+		timeout = regexp2.DefaultMatchTimeout
+	}
+	rx, owned := r.rx, false
+	if rx.MatchTimeout != timeout || !vm.r.regexpMatchDeadline.IsZero() {
+		c := *r.template
+		c.MatchTimeout = timeout
+		rx, owned = &c, true
+	}
+	return &regexp2Wrapper{rx: rx, template: r.template, vm: vm, timeout: timeout, owned: owned}
+}
+
+// beforeMatch stops an interrupted script, and bounds the match about to start by what is left until the
+// runtime's match deadline.
+func (r *regexp2Wrapper) beforeMatch() {
+	r.throwIfInterrupted()
+	r.cutByDeadline = false
+	if !r.owned || r.vm == nil {
+		return
+	}
+	deadline := r.vm.r.regexpMatchDeadline
+	if deadline.IsZero() {
+		// Restore what an earlier deadline cut.
+		r.rx.MatchTimeout = r.timeout
+		if r.timeout == 0 {
+			r.rx.MatchTimeout = regexp2.DefaultMatchTimeout
+		}
+		return
+	}
+	// Kept positive: regexp2 does not expect a timeout of 0 or less.
+	left := time.Until(deadline)
+	if left < time.Millisecond {
+		left = time.Millisecond
+	}
+	r.cutByDeadline = true
+	if r.timeout > 0 && left > r.timeout {
+		left, r.cutByDeadline = r.timeout, false
+	}
+	r.rx.MatchTimeout = left
+}
+
+// matchFailed throws for a match regexp2 gave up on. At the match deadline, or with an interrupt pending, that
+// is an interrupt, which no script can catch and no native caller takes for an ordinary error. A match that
+// only ran past the timeout is a RangeError.
+func (r *regexp2Wrapper) matchFailed(err error) {
+	if r.cutByDeadline {
+		r.vm.interruptIfNone(r.vm.r.regexpDeadlineReason)
+	}
+	r.throwIfInterrupted()
+	panic(regexpMatchError(err))
+}
+
+// throwIfInterrupted stops the script the way the vm does between instructions. Native callbacks, for example
+// promise reactions bound to RegExp.prototype.test, can run one match after another without any instruction.
+func (r *regexp2Wrapper) throwIfInterrupted() {
+	if r.vm != nil {
+		r.vm.throwIfInterrupted()
+	}
+}
+
+func (vm *vm) throwIfInterrupted() {
+	if atomic.LoadUint32(&vm.interrupted) == 0 {
+		return
+	}
+	vm.interruptLock.Lock()
+	err := &InterruptedError{iface: vm.interruptVal}
+	err.stack = vm.captureStack(nil, 0)
+	vm.interruptLock.Unlock()
+	panic(err)
 }
 
 func (r *regexpWrapper) findAllSubmatchIndex(s string, limit int, sticky bool) (results [][]int) {

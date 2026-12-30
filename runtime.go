@@ -203,6 +203,12 @@ type Runtime struct {
 
 	promiseRejectionTracker PromiseRejectionTracker
 	asyncContextTracker     AsyncContextTracker
+
+	// Upper bound for a single regexp2 match, 0 meaning no limit. See SetRegexpMatchTimeout.
+	regexpMatchTimeout time.Duration
+	// When regexp2 matches are given up, zero meaning never. See SetRegexpMatchDeadline.
+	regexpMatchDeadline  time.Time
+	regexpDeadlineReason interface{}
 }
 
 type StackFrame struct {
@@ -2457,6 +2463,31 @@ func (r *Runtime) SetExportOptions(opts ...ExportOptions) {
 // from the vm goroutine or when the vm is not running.
 func (r *Runtime) SetMaxCallStackSize(size int) {
 	r.vm.maxCallStackSize = size
+}
+
+// SetRegexpMatchTimeout sets the upper bound for a single regular expression match performed by this Runtime.
+// Regular expressions that need backtracking are evaluated by regexp2, and Interrupt() cannot stop a match in progress,
+// so a catastrophic pattern can keep the goroutine busy indefinitely. With a positive timeout such a match is aborted
+// and a RangeError is thrown. A value <= 0 means no limit, which is the default.
+//
+// The timeout applies to the search for a single match, not to the whole operation. It is applied when a regular
+// expression is instantiated, so it affects expressions created after the call.
+// This method (as the rest of the Set* methods) is not safe for concurrent use and may only be called
+// from the vm goroutine or when the vm is not running.
+func (r *Runtime) SetRegexpMatchTimeout(timeout time.Duration) {
+	r.regexpMatchTimeout = timeout
+}
+
+// SetRegexpMatchDeadline sets a time at which regular expression matches evaluated by regexp2 are given up: a
+// match started late gets only what is left, not the whole match timeout. A match given up at the deadline
+// interrupts the script as Interrupt(reason) would, without depending on a timer of the caller's. The zero time
+// means no deadline.
+//
+// Set it before running the script: expressions created earlier may not be bound by it. It is not safe for
+// concurrent use. regexp2 keeps time in steps of 100ms, and adds one step to each timeout, so a match may run
+// up to about 200ms past the deadline.
+func (r *Runtime) SetRegexpMatchDeadline(deadline time.Time, reason interface{}) {
+	r.regexpMatchDeadline, r.regexpDeadlineReason = deadline, reason
 }
 
 // New is an equivalent of the 'new' operator allowing to call it directly from Go.
