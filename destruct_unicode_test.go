@@ -13,3 +13,26 @@ func TestObjectRestWithNonASCIINames(t *testing.T) {
 	`
 	testScriptWithTestLib(SCRIPT, _undefined, t)
 }
+
+// JSON.stringify returns a new string on each call, so equal names must be matched by content, not identity.
+func TestProxyDuplicateImportedNames(t *testing.T) {
+	const SCRIPT = `
+	const proxy = new Proxy({}, {ownKeys: () => [JSON.stringify("ü"), JSON.stringify("ü")]});
+	assert.throws(TypeError, () => Reflect.ownKeys(proxy));
+	`
+	testScriptWithTestLib(SCRIPT, _undefined, t)
+}
+
+func TestObjectRestExcludesImportedName(t *testing.T) {
+	const SCRIPT = `
+	const name = () => JSON.stringify("ü".repeat(20));
+	const source = new Proxy({}, {
+		ownKeys: () => [name(), "kept"],
+		getOwnPropertyDescriptor: () => ({value: 1, enumerable: true, configurable: true}),
+		get: () => 1,
+	});
+	const {[name()]: excluded, ...rest} = source;
+	assert.sameValue(JSON.stringify(rest), '{"kept":1}');
+	`
+	testScriptWithTestLib(SCRIPT, _undefined, t)
+}
