@@ -286,3 +286,60 @@ func TestStringSplit(t *testing.T) {
 `
 	testScriptWithTestLib(SCRIPT, _undefined, t)
 }
+
+func TestStringRepeatNonASCII(t *testing.T) {
+	const SCRIPT = `
+	assert.sameValue('ä'.repeat(3), 'äää', "single umlaut");
+	assert.sameValue('äb'.repeat(2), 'äbäb', "umlaut first");
+	assert.sameValue('bä'.repeat(2), 'bäbä', "ASCII first");
+	assert.sameValue('😀'.repeat(2), '😀😀', "surrogate pair");
+	assert.sameValue('ä'.repeat(3).length, 3, "length");
+	assert.sameValue('😀'.repeat(2).length, 4, "surrogate pair length");
+	assert.sameValue('ä'.repeat(0), '', "count 0");
+	assert.sameValue('ä'.repeat(1), 'ä', "count 1");
+	assert.sameValue('äb'.repeat(1), 'äb', "mixed, count 1");
+	assert.sameValue('😀'.repeat(1), '😀', "surrogate pair, count 1");
+	assert.sameValue('ab'.repeat(2), 'abab', "ASCII");
+	`
+	testScriptWithTestLib(SCRIPT, _undefined, t)
+}
+
+func TestUnicodeStringBuilderGrowBeforeWrite(t *testing.T) {
+	u := newStringValue("äb").(unicodeString)
+	var sb unicodeStringBuilder
+	sb.Grow(u.Length())
+	sb.writeUnicodeString(u)
+	if res := sb.String(); !res.SameAs(u) {
+		t.Fatalf("unexpected result: %q", res.String())
+	}
+}
+
+// An oversized length must be a RangeError the script can catch, not a Go
+// panic that escapes RunString.
+func TestStringOversizedLengthIsCatchable(t *testing.T) {
+	for _, expr := range []string{
+		`'a'.repeat(2**53-1)`,
+		`'a'.repeat(1e300)`,
+		`'xx'.repeat(1e300)`,
+		`'ä'.repeat(2**53-1)`,
+		`'ä'.repeat(1e300)`,
+		`'a'.padStart(2**53-1)`,
+		`'a'.padEnd(2**53-1, 'ä')`,
+		`'ä'.padEnd(2**53-1)`,
+	} {
+		t.Run(expr, func(t *testing.T) {
+			defer func() {
+				if x := recover(); x != nil {
+					t.Fatalf("Go panic escaped RunString: %v", x)
+				}
+			}()
+			v, err := New().RunString(`try { ` + expr + `; "no error" } catch (e) { e.name }`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s := v.String(); s != "RangeError" {
+				t.Fatalf("expected RangeError, got %q", s)
+			}
+		})
+	}
+}

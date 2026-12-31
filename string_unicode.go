@@ -136,18 +136,20 @@ func (rr *unicodeRuneReader) ReadRune() (r rune, size int, err error) {
 }
 
 func (b *unicodeStringBuilder) Grow(n int) {
+	if n < 0 {
+		panic(rangeError("Invalid string length"))
+	}
 	if len(b.buf) == 0 {
-		n++
+		// Reserve room for the BOM. With n == math.MaxInt the increment
+		// wraps around to a negative length.
+		n = toStringLen(n + 1)
 	}
 	if cap(b.buf)-len(b.buf) < n {
-		buf := make([]uint16, len(b.buf), 2*cap(b.buf)+n)
+		newCap := safeMul(2, cap(b.buf)) + n
+		buf := make([]uint16, len(b.buf), newCap)
 		copy(buf, b.buf)
 		b.buf = buf
 	}
-}
-
-func (b *unicodeStringBuilder) ensureStarted(initialSize int) {
-	b.Grow(initialSize)
 	if len(b.buf) == 0 {
 		b.buf = append(b.buf, unistring.BOM)
 	}
@@ -181,7 +183,7 @@ func (b *unicodeStringBuilder) String() String {
 }
 
 func (b *unicodeStringBuilder) WriteRune(r rune) {
-	b.ensureStarted(2)
+	b.Grow(2)
 	b.writeRuneFast(r)
 }
 
@@ -284,7 +286,7 @@ func (b *StringBuilder) String() String {
 
 func (b *StringBuilder) Grow(n int) {
 	if b.ascii() {
-		b.asciiBuilder.Grow(n)
+		b.asciiBuilder.Grow(toStringLen(n))
 	} else {
 		b.unicodeBuilder.Grow(n)
 	}
@@ -306,7 +308,7 @@ func (b *StringBuilder) switchToUnicode(extraLen int) {
 		if newCap < c {
 			newCap = c
 		}
-		b.unicodeBuilder.ensureStarted(newCap)
+		b.unicodeBuilder.Grow(newCap)
 		b.unicodeBuilder.writeASCIIString(b.asciiBuilder.String())
 		b.asciiBuilder.Reset()
 	}

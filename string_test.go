@@ -177,6 +177,95 @@ func TestStringBuilder(t *testing.T) {
 	})
 }
 
+func TestUnicodeRepeat(t *testing.T) {
+	testCases := []struct {
+		name     string
+		script   string
+		expected string
+	}{
+		{
+			name: "Unicode character only",
+			script: `
+				var str = "★";
+				str.repeat(3);
+			`,
+			expected: "★★★",
+		},
+		{
+			name: "Mixed unicode",
+			script: `
+				var str = "a★b★c";
+				str.repeat(2);
+			`,
+			expected: "a★b★ca★b★c",
+		},
+		{
+			name: "Single unicode char repeated once",
+			script: `
+				var str = "★";
+				str.repeat(1);
+			`,
+			expected: "★",
+		},
+		{
+			name: "Unicode with surrogate pairs",
+			script: `
+				var str = "𝐀𝐁";
+				str.repeat(2);
+			`,
+			expected: "𝐀𝐁𝐀𝐁",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := New()
+			v, err := vm.RunString(tc.script)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := v.String()
+			if result != tc.expected {
+				t.Fatalf("Expected '%s' but got '%s'. Length expected: %d, got: %d",
+					tc.expected, result, len([]rune(tc.expected)), len([]rune(result)))
+			}
+		})
+	}
+}
+
+func TestStringMaxLen(t *testing.T) {
+	const SCRIPT = `
+	assert.throws(RangeError, () => {
+		'x'.repeat(1e300); // makeslice panic
+	});
+
+	assert.throws(RangeError, () => {
+		'xx'.repeat(1e300); // integer overflow
+	});
+
+	assert.throws(RangeError, () => {
+		'\u2605'.repeat(1e300); // count clamped to math.MaxInt
+	});
+
+	assert.throws(RangeError, () => {
+		'\u2605'.repeat(2**63);
+	});
+
+	assert.throws(RangeError, () => {
+		'a'.repeat(2**53-1);
+	});
+
+	assert.throws(RangeError, () => {
+		'a'.padStart(2**53-1);
+	});
+
+	assert.throws(RangeError, () => {
+		'\u2605'.padEnd(2**53-1);
+	});
+	`
+	testScriptWithTestLib(SCRIPT, _undefined, t)
+}
+
 func BenchmarkASCIIConcat(b *testing.B) {
 	vm := New()
 
