@@ -313,3 +313,33 @@ func TestUnicodeStringBuilderGrowBeforeWrite(t *testing.T) {
 		t.Fatalf("unexpected result: %q", res.String())
 	}
 }
+
+// An oversized length must be a RangeError the script can catch, not a Go
+// panic that escapes RunString.
+func TestStringOversizedLengthIsCatchable(t *testing.T) {
+	for _, expr := range []string{
+		`'a'.repeat(2**53-1)`,
+		`'a'.repeat(1e300)`,
+		`'xx'.repeat(1e300)`,
+		`'ä'.repeat(2**53-1)`,
+		`'ä'.repeat(1e300)`,
+		`'a'.padStart(2**53-1)`,
+		`'a'.padEnd(2**53-1, 'ä')`,
+		`'ä'.padEnd(2**53-1)`,
+	} {
+		t.Run(expr, func(t *testing.T) {
+			defer func() {
+				if x := recover(); x != nil {
+					t.Fatalf("Go panic escaped RunString: %v", x)
+				}
+			}()
+			v, err := New().RunString(`try { ` + expr + `; "no error" } catch (e) { e.name }`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s := v.String(); s != "RangeError" {
+				t.Fatalf("expected RangeError, got %q", s)
+			}
+		})
+	}
+}
